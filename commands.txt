@@ -1,0 +1,64 @@
+ДЗ 4. MPI + CUDA на Полюсе
+
+Сборка основной программы из каталога mpi_cuda
+
+export LANG=C LC_ALL=C PYTHONUTF8=1 OMPI_CC=gcc
+source /polusfs/setenv/setup.SMPI
+make -B
+
+Запуск внутри выделенного задания LSF
+
+source /polusfs/setenv/setup.SMPI
+
+Для каждой пары N и L выбирается одна строка по размещению GPU.
+N = 1000, 512, 256, 128. L = 1 или 3.141592653589793.
+После прогрева выполнялось по 10 повторов, каждый по 20 шагов.
+
+1 узел, 1 GPU
+mpiexec -np 1 -npernode 1 --rank-by slot ./wave_cuda "$N" 20 "$L" "$L" "$L"
+
+1 узел, 2 GPU
+mpiexec -np 2 -npernode 2 --rank-by slot ./wave_cuda "$N" 20 "$L" "$L" "$L"
+
+2 узла, 2 GPU
+mpiexec -np 2 -npernode 1 --rank-by slot ./wave_cuda "$N" 20 "$L" "$L" "$L"
+
+2 узла, 3 GPU
+mpiexec -np 3 -npernode 2 --rank-by slot ./wave_cuda "$N" 20 "$L" "$L" "$L"
+
+2 узла, 4 GPU
+mpiexec -np 4 -npernode 2 --rank-by slot ./wave_cuda "$N" 20 "$L" "$L" "$L"
+
+Дополнительные измерения в ДЗ 4
+
+Варианты для сравнения блоков получены из main.cu заменой threads = 512
+на threads = 128 и threads = 256. Для 512 нитей использовалась wave_cuda.
+N = 128, 512.
+
+nvcc -O3 -std=c++11 -arch=sm_60 -ccbin=mpicc block128.cu -o block128 -lstdc++ -lm
+nvcc -O3 -std=c++11 -arch=sm_60 -ccbin=mpicc block256.cu -o block256 -lstdc++ -lm
+mpiexec -np 4 -npernode 2 --rank-by slot ./block128 "$N" 20 1 1 1
+mpiexec -np 4 -npernode 2 --rank-by slot ./block256 "$N" 20 1 1 1
+
+В wait.cu вызов check(cudaEventSynchronize(end_inner)) перенесён сразу
+после check(cudaEventRecord(end_inner, 0)). Для N = 512, 1000 пары
+(p, c) равны (2, 2), (2, 1), (3, 2), (4, 2) при обоих L.
+
+nvcc -O3 -std=c++11 -arch=sm_60 -ccbin=mpicc wait.cu -o wait_cuda -lstdc++ -lm
+mpiexec -np "$p" -npernode "$c" --rank-by slot ./wait_cuda "$N" 20 "$L" "$L" "$L"
+
+Таблицы 9–11. Отдельная серия на одном узле с исходной версией CUDA.
+Здесь приведены имена файлов из каталога измерений. По три повтора
+для всех четырёх N и обоих L.
+
+source /polusfs/setenv/setup.SMPI
+export OMPI_CXX=g++ OMPI_CC=gcc
+g++ -O3 -std=c++11 -Wall -Wextra serial.cpp -o serial
+g++ -O3 -std=c++11 -Wall -Wextra -fopenmp omp.cpp -o omp
+mpicxx -O3 -std=c++11 -Wall -Wextra mpi.cpp -o mpi
+make -B
+
+mpiexec -np 1 ./wave_cuda "$N" 20 "$L" "$L" "$L"
+./omp "$N" 20 20 "$L" "$L" "$L"
+mpiexec --bind-to core --map-by socket --nooversubscribe -np 20 ./mpi "$N" 20 "$L" "$L" "$L"
+./serial "$N" 20 "$L" "$L" "$L"

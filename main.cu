@@ -46,8 +46,8 @@ __global__ void init(double *a, double *old, const double *sx, const double *sy,
 }
 
 __global__ void step(const double *a, double *old, const double *sx, const double *sy,
-                     double *error, int nx, int m, double rx, double ry, double rz,
-                     double ct, bool first) {
+                     double *error, int begin, int end, int m, double rx, double ry, double rz,
+                     double ct, bool first, bool edges) {
     int q = blockIdx.x * blockDim.x + threadIdx.x;
     int plane = m * m;
     if (q >= plane) return;
@@ -55,7 +55,8 @@ __global__ void step(const double *a, double *old, const double *sx, const doubl
     double e = 0;
     if (j > 0 && j < m - 1 && k > 0 && k < m - 1) {
         double yz = sy[j] * sy[k] * ct;
-        for (int i = 1; i <= nx; i++) {
+        int stride = edges ? end - 1 : 1;
+        for (int i = begin; i <= end; i += stride) {
             int p = i * plane + q;
             double d = rx * (a[p - plane] - 2 * a[p] + a[p + plane])
                      + ry * (a[p - m] - 2 * a[p] + a[p + m])
@@ -71,6 +72,7 @@ __global__ void step(const double *a, double *old, const double *sx, const doubl
             if (diff > e) e = diff;
         }
     }
+    if (edges && error[q] > e) e = error[q];
     error[q] = e;
     if (first || e > error[plane + q]) error[plane + q] = e;
 }
@@ -130,6 +132,12 @@ int main(int argc, char **argv) {
     check(cudaMalloc(&sx, x.size() * sizeof(double)));
     check(cudaMalloc(&sy, y.size() * sizeof(double)));
     check(cudaMalloc(&error, 2 * bytes));
+    bool split = procs > 1 && nx > 2;
+    cudaEvent_t start_inner, end_inner;
+    if (split) {
+        check(cudaEventCreate(&start_inner));
+        check(cudaEventCreate(&end_inner));
+    }
     double setup = MPI_Wtime() - start;
     double t = MPI_Wtime();
     check(cudaMemcpy(sx, x.data(), x.size() * sizeof(double), cudaMemcpyHostToDevice));
@@ -146,6 +154,7 @@ int main(int argc, char **argv) {
     double calc = MPI_Wtime();
     double d2h = 0, mpi = 0, periodic = 0, compute = 0;
     for (long long s = 1; s <= steps; s++) {
+        double ct = std::cos(w * (s * tau));
         t = MPI_Wtime();
         if (procs == 1) {
             check(cudaMemcpy(a, a + nx * plane, bytes, cudaMemcpyDeviceToDevice));
@@ -156,12 +165,25 @@ int main(int argc, char **argv) {
             check(cudaMemcpy(buf.data(), a + plane, bytes, cudaMemcpyDeviceToHost));
             check(cudaMemcpy(buf.data() + plane, a + nx * plane, bytes, cudaMemcpyDeviceToHost));
             d2h += MPI_Wtime() - t;
+            if (split) {
+                check(cudaEventRecord(start_inner, 0));
+                step<<<blocks, threads>>>(a, old, sx, sy, error, 2, nx - 1, m,
+                                          rx, ry, rz, ct, s == 1, false);
+                check(cudaGetLastError());
+                check(cudaEventRecord(end_inner, 0));
+            }
             t = MPI_Wtime();
             MPI_Sendrecv_replace(buf.data(), plane, MPI_DOUBLE, left, 0, right, 0,
                                  MPI_COMM_WORLD, MPI_STATUS_IGNORE);
             MPI_Sendrecv_replace(buf.data() + plane, plane, MPI_DOUBLE, right, 1, left, 1,
                                  MPI_COMM_WORLD, MPI_STATUS_IGNORE);
             mpi += MPI_Wtime() - t;
+            if (split) {
+                float ms;
+                check(cudaEventSynchronize(end_inner));
+                check(cudaEventElapsedTime(&ms, start_inner, end_inner));
+                compute += ms / 1000.0;
+            }
             t = MPI_Wtime();
             check(cudaMemcpy(a + (nx + 1) * plane, buf.data(), bytes, cudaMemcpyHostToDevice));
             check(cudaMemcpy(a, buf.data() + plane, bytes, cudaMemcpyHostToDevice));
@@ -169,7 +191,8 @@ int main(int argc, char **argv) {
             h2d += MPI_Wtime() - t;
         }
         t = MPI_Wtime();
-        step<<<blocks, threads>>>(a, old, sx, sy, error, nx, m, rx, ry, rz, std::cos(w * (s * tau)), s == 1);
+        step<<<blocks, threads>>>(a, old, sx, sy, error, 1, nx, m,
+                                  rx, ry, rz, ct, s == 1, split);
         check(cudaGetLastError());
         check(cudaDeviceSynchronize());
         double *temp = a;
@@ -192,6 +215,10 @@ int main(int argc, char **argv) {
     mpi += MPI_Wtime() - t;
     double seconds = MPI_Wtime() - calc;
     t = MPI_Wtime();
+    if (split) {
+        check(cudaEventDestroy(start_inner));
+        check(cudaEventDestroy(end_inner));
+    }
     check(cudaFree(error));
     check(cudaFree(sy));
     check(cudaFree(sx));
